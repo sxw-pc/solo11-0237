@@ -1,4 +1,5 @@
 from .store import one,many,event
+from .maintenance_window import open_window
 def catalog(db,r):
     if min(r['cpu'],r['warmup'],r['cost'])<=0:return event(db,'catalog',r['kind'],'invalid_machine',{})
     db.execute('INSERT OR REPLACE INTO machine_types VALUES(?,?,?,?)',(r['kind'],r['cpu'],r['warmup'],r['cost']))
@@ -35,10 +36,35 @@ def ready(db,r):
 def register(db,r):
     db.execute('INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?,?)',(r['id'],r['kind'],r['zone'],r['cpu'],r['ready'],int(r['healthy'])))
     return event(db,'register',r['id'],'available' if r['healthy'] else 'failed',{})
+def maintenance(db,r):
+    """Planned maintenance entry point -- distinct from hardware isolation.
+
+    A withheld freeze decision leaves the node serving: it must not be marked
+    unhealthy and customer replicas must not be pushed into an at-risk state.
+    Only an admitted window may take the node down, and even then the decision
+    evidence is the same record the customer downtime audit will cite.
+    """
+    node=one(db,'SELECT * FROM nodes WHERE id=?',(r['id'],))
+    if not node:return event(db,'maintenance',r['id'],'missing',{})
+    decision=open_window(db,r['site'],r['id'],r['freeze_until'],r['at'])
+    if decision['decision']!='open':
+        return event(db,'maintenance',r['id'],'maintenance_hold',
+                     {'site':r['site'],'freeze_until':r['freeze_until'],
+                      'reason':decision['reason'],'node_healthy':node['healthy']})
+    db.execute('UPDATE nodes SET healthy=0 WHERE id=?',(r['id'],))
+    return event(db,'maintenance',r['id'],'maintenance_open',
+                 {'site':r['site'],'freeze_until':r['freeze_until'],
+                  'reason':decision['reason'],'evidence':decision['evidence']})
 def fail(db,r):
     node=one(db,'SELECT * FROM nodes WHERE id=?',(r['id'],))
     if not node:return event(db,'fail',r['id'],'missing',{})
+    reason=r.get('reason','hardware_fault')
+    # A frozen planned-maintenance request must not sneak through the fault
+    # isolation entrance: that would manufacture a fake hardware failure and
+    # expose customer replicas to risk without a timing-admitted window.
+    if reason=='planned_maintenance' and not r.get('window_admitted',False):
+        return event(db,'fail',r['id'],'maintenance_gate_required',{'reason':reason})
     db.execute('UPDATE nodes SET healthy=0 WHERE id=?',(r['id'],))
     affected=many(db,'SELECT demand FROM placements WHERE node=? AND status=?',(r['id'],'active'))
     db.execute('UPDATE placements SET status=? WHERE node=?',('at_risk',r['id']))
-    return event(db,'fail',r['id'],'isolated',{'affected':[x['demand'] for x in affected]})
+    return event(db,'fail',r['id'],'isolated',{'reason':reason,'affected':[x['demand'] for x in affected]})
