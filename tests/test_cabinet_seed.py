@@ -1,12 +1,12 @@
 import sqlite3
 import unittest
 
-from cloudctl.cooling_capture import import_page
-from cloudctl.cabinet_gate import permit
+from cloudctl.cooling_capture import import_page, import_topology
+from cloudctl.cabinet_gate import permit, register_cabinet
 
 
 class CabinetSeedTests(unittest.TestCase):
-    def test_shared_ticket_ignores_branch_shortfall(self):
+    def test_branch_evidence_gates_cabinet_permit(self):
         db = sqlite3.connect(':memory:')
         rows = [
             {'meter': 'main', 'loop': 'L1', 'tick': 9, 'flow_lpm': 100, 'temp_c': 24},
@@ -14,5 +14,14 @@ class CabinetSeedTests(unittest.TestCase):
             {'meter': 'B', 'loop': 'B', 'tick': 9, 'flow_lpm': 30, 'temp_c': 29},
         ]
         import_page(db, 'page9', rows, 10)
-        self.assertEqual(permit(db, 'cabinet-B', 'L1', 10)['decision'], 'permit')
-        self.assertEqual(db.execute('SELECT decision FROM cabinet_permits WHERE cabinet=?', ('cabinet-B',)).fetchone()[0], 'permit')
+        import_topology(db, 'topo1', [
+            {'meter': 'main', 'role': 'main', 'loop': 'L1'},
+            {'meter': 'A', 'role': 'branch', 'loop': 'A'},
+            {'meter': 'B', 'role': 'branch', 'loop': 'B'},
+        ], [{'parent': 'main', 'child': 'A'}, {'parent': 'main', 'child': 'B'}], 10)
+        register_cabinet(db, 'cabinet-B', 'B', 'L1', 'topo1')
+        # B's branch only carries 30 L/min: the shared header ticket can no
+        # longer make cabinet B safe.
+        self.assertEqual(permit(db, 'cabinet-B', 10)['decision'], 'hold')
+        self.assertEqual(db.execute('SELECT decision FROM cabinet_permits WHERE cabinet=? AND at=10',
+                                    ('cabinet-B',)).fetchone()[0], 'hold')
